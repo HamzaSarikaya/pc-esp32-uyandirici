@@ -34,6 +34,7 @@ ESP32 PC'ye komut gönderemez, magic packet sadece açar. Bu yüzden kapatma gib
 - Yerel ağ için HMAC-SHA256 imzalı API (tekrar oynatma korumalı).
 - Dış izleme (isteğe bağlı): healthchecks.io ile ESP32'nin kendi elektriği kesilirse uyarı.
 - Kendini koruma: bellek azalırsa, WiFi uzun süre kesilirse ya da kod donarsa otomatik yeniden başlama.
+- WiFi kopma günlüğü: süre, sebep ve sinyal gücü `/gecmis` içinde görünür.
 - Kablosuz güncelleme (OTA), şifreli.
 - Spam koruması ve yetkisiz kullanıcı bildirimi. Bot yalnızca tanımlı chat ID'ye cevap verir.
 
@@ -106,7 +107,7 @@ Remove-Item -Recurse "$env:LOCALAPPDATA\PcEspAjan"
 | `/zamanlayici`, `/iptal` | Zamanlayıcıyı gösterir / iptal eder |
 | `/kapat`, `/yenidenbaslat`, `/uyku`, `/kilitle` | PC güç komutları (onay ister) |
 | `/rustdesk` | PC'de RustDesk servisini başlatır |
-| `/bilgi`, `/gecmis` | ESP32 durumu, son olaylar |
+| `/bilgi`, `/gecmis` | ESP32 durumu, son olaylar ve WiFi kopmaları |
 
 ## Güvenlik
 
