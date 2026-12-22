@@ -79,6 +79,12 @@ Unregister-ScheduledTask -TaskName "PC Uyandirici Ajan" -Confirm:$false
 Remove-Item -Recurse "$env:LOCALAPPDATA\PcEspAjan"
 ```
 
+İsteğe bağlı: Telegram'dan RustDesk servisini başlatabilmek için, RustDesk servisi kuruluyken yönetici PowerShell'de bir kez çalıştır:
+
+```powershell
+.\pc_ajan\rustdesk-izin.ps1
+```
+
 ### 4. Uyku + zamanlayıcı betiği
 
 ```powershell
@@ -99,6 +105,7 @@ Remove-Item -Recurse "$env:LOCALAPPDATA\PcEspAjan"
 | `/zamanlakapat 120`, `/zamanlauyku 120` | Süre sonunda kapatır / uyutur |
 | `/zamanlayici`, `/iptal` | Zamanlayıcıyı gösterir / iptal eder |
 | `/kapat`, `/yenidenbaslat`, `/uyku`, `/kilitle` | PC güç komutları (onay ister) |
+| `/rustdesk` | PC'de RustDesk servisini başlatır |
 | `/bilgi`, `/gecmis` | ESP32 durumu, son olaylar |
 
 ## Güvenlik

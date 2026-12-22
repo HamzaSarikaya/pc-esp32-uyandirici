@@ -58,6 +58,7 @@ const char* KEYBOARD_TIMER =
 const char* KEYBOARD_POWER =
   "[[\"Kilitle\",\"Uyku\"],"
   "[\"Yeniden Başlat\",\"Bilgisayarı Kapat\"],"
+  "[\"RustDesk'i Başlat\"],"
   "[\"Kapatmayı İptal Et\",\"Geri\"]]";
 const char* KEYBOARD_CONFIRM = "[[\"Evet, onaylıyorum\",\"Vazgeç\"]]";
 const char* KEYBOARD_TIMER_TYPE =
@@ -513,7 +514,7 @@ void sendHelp(const String& chatId) {
     "Zamanlayıcıyı İptal Et\n"
     "Bilgi - ESP bilgisi\n"
     "Geçmiş - son olaylar\n"
-    "Güç Menüsü - kilitle, uyku, yeniden başlat, kapat\n\n"
+    "Güç Menüsü - kilitle, uyku, yeniden başlat, kapat, RustDesk'i başlat\n\n"
     "Yazarak da kullanabilirsin: /ac, /durum, /zamanla 120, /zamanlayici, /iptal, /bilgi, /gecmis, "
     "/kilitle, /uyku, /yenidenbaslat, /kapat");
 }
@@ -613,6 +614,8 @@ void onCommandDelivered(const String& cmd) {
     msg = "Komut PC'ye ulaştı, PC uykuya geçiyor.";
   } else if (cmd == "kilit") {
     msg = "PC kilitlendi.";
+  } else if (cmd == "rustdesk") {
+    msg = "Komut PC'ye ulaştı, RustDesk servisi başlatılıyor. Birkaç saniye sonra bağlanmayı dene.";
   } else if (cmd == "iptal") {
     shutdownExpected = false;
     msg = "İptal komutu PC'ye ulaştı.";
@@ -648,6 +651,7 @@ String normalize(String t) {
   if (t == "Yeniden Başlat") return "/yenidenbaslat";
   if (t == "Bilgisayarı Kapat") return "/kapat";
   if (t == "Kapatmayı İptal Et") return "/kapatiptal";
+  if (t == "RustDesk'i Başlat") return "/rustdesk";
   if (t == "Geri") return "/geri";
   if (t == "Evet, onaylıyorum") return "/onay";
   if (t.startsWith("/")) {
@@ -784,6 +788,17 @@ void handleMessages(int count) {
       } else {
         queueCommand("kilit");
         sendMain(chatId, "Kilitleme komutu sıraya alındı.");
+      }
+    } else if (cmd == "/rustdesk") {
+      if (!agentAlive()) {
+        if (pcIsOnline()) {
+          sendMain(chatId, "PC açık ama PC ajanı yanıt vermiyor. Komut iletilemez.");
+        } else {
+          sendMain(chatId, "PC kapalı ya da uykuda görünüyor. Önce PC'yi aç.");
+        }
+      } else {
+        queueCommand("rustdesk");
+        sendMain(chatId, "RustDesk servisini başlatma komutu sıraya alındı.");
       }
     } else if (cmd == "/kapatiptal") {
       if (!agentAlive()) {

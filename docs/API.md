@@ -10,7 +10,7 @@ ESP32, yerel ağda (`192.168.1.x`) bir HTTP API sunar. Adres: `http://<ESP32-IP>
 | `GET /zamanla?dk=N` | N dakika sonra PC'yi açacak zamanlayıcı kurar | `zamanlayici kuruldu: N dk` |
 | `GET /zamanlayici` | Kalan süreyi okur (doğrulama için) | `kalan_dk=N` / `yok` |
 | `GET /iptal` | Açma zamanlayıcısını iptal eder | `zamanlayici iptal edildi` / `zamanlayici yok` |
-| `GET /komut` | Yalnızca PC ajanı içindir; bekleyen güç komutunu teslim eder | `kapat`, `yeniden`, `uyku`, `kilit`, `iptal`, `yok` |
+| `GET /komut` | Yalnızca PC ajanı içindir; bekleyen güç komutunu teslim eder | `kapat`, `yeniden`, `uyku`, `kilit`, `iptal`, `rustdesk`, `yok` |
 
 `dk` değeri 1 ile 10080 arasında olmalıdır (en fazla 7 gün).
 
