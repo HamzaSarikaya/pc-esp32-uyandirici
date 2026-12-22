@@ -29,6 +29,12 @@ const long TIME_ZONE_SEC = 3 * 3600;                 // Türkiye (UTC+3)
 const unsigned long CHECK_INTERVAL = 2000;           // Telegram kontrol aralığı
 const unsigned long WAKE_TIMEOUT = 120000;           // PC açıldı mı bekleme süresi
 const unsigned long WIFI_LOST_RESTART = 300000;      // WiFi bu kadar kesilirse yeniden başla
+const unsigned long WIFI_BOOT_WAIT = 180000;         // açılışta WiFi için en fazla bekleme, sonra yeniden başla
+const unsigned long WIFI_BOOT_RETRY = 20000;         // açılışta bağlanmayı yeniden deneme aralığı
+const unsigned long WIFI_RETRY_INTERVAL = 10000;     // çalışırken yeniden bağlanma aralığı (sık çağrı denemeyi yarıda keser)
+const uint32_t NET_TIMEOUT_SEC = 8;                  // sunucuya bağlanma / yazma süresi
+const uint32_t TLS_TIMEOUT_SEC = 12;                 // TLS el sıkışması (kütüphane varsayılanı 120 sn, watchdog'u aşıyordu)
+const uint32_t WATCHDOG_SEC = 90;                    // tek bir ağ işleminin en kötü süresinden (DNS dahil ~70 sn) uzun olmalı
 const unsigned long PC_MONITOR_INTERVAL = 30000;     // PC yoklama aralığı
 const unsigned long AC_COOLDOWN = 60000;             // /ac tekrar bekleme
 const unsigned long RATE_WINDOW = 20000;             // spam penceresi
@@ -58,6 +64,7 @@ const char* KEYBOARD_TIMER =
 const char* KEYBOARD_POWER =
   "[[\"Kilitle\",\"Uyku\"],"
   "[\"Yeniden Başlat\",\"Bilgisayarı Kapat\"],"
+  "[\"RustDesk'i Başlat\"],"
   "[\"Kapatmayı İptal Et\",\"Geri\"]]";
 const char* KEYBOARD_CONFIRM = "[[\"Evet, onaylıyorum\",\"Vazgeç\"]]";
 const char* KEYBOARD_TIMER_TYPE =
@@ -66,13 +73,42 @@ const char* KEYBOARD_TIMER_TYPE =
   "[\"Vazgeç\"]]";
 
 // ---------- DURUM ----------
-WiFiClientSecure securedClient;
+// Telegram istemcisi: her bağlantı denemesinden önce watchdog'u besler, WiFi yoksa hiç beklemez.
+// Kütüphane her isteği connect() ile başlattığı için art arda gelen yavaş istekler watchdog'u tetiklemez.
+class TelegramClient : public WiFiClientSecure {
+public:
+  using WiFiClientSecure::connect;
+  int connect(const char* host, uint16_t port) override {
+    esp_task_wdt_reset();
+    int ok = WiFi.status() == WL_CONNECTED ? WiFiClientSecure::connect(host, port) : 0;
+    if (!ok) delay(250);   // kütüphane hemen tekrar dener, boşa dönmesin
+    return ok;
+  }
+};
+
+TelegramClient securedClient;
 UniversalTelegramBot bot(BOT_TOKEN, securedClient);
 WebServer server(80);
 Preferences prefs;
 
 unsigned long lastCheck = 0;
 unsigned long wifiLostSince = 0;
+unsigned long lastWifiRetry = 0;
+
+// WiFi kopma kaydı (olaylar WiFi görevinde gelir, loop() içinde günlüğe yazılır)
+static portMUX_TYPE wifiMux = portMUX_INITIALIZER_UNLOCKED;
+static volatile bool wifiEverUp = false;
+static volatile bool wifiDropOpen = false;    // kopuk, henüz geri gelmedi
+static volatile bool wifiDropReady = false;   // geri geldi, günlüğe yazılacak
+static volatile uint8_t wifiDropReason = 0;
+static volatile uint8_t wifiFailReason = 0;   // en son başarısızlık sebebi
+static volatile unsigned long wifiDropAt = 0;
+static volatile unsigned long wifiUpAt = 0;
+int lastRssi = 0;
+int wifiDropCount = 0;
+unsigned long bootWifiMs = 0;
+unsigned long ntpStart = 0;   // saat beklemeye başlanan an
+String wifiLog = "";        // son WiFi kopmaları, en yenisi üstte (en fazla 10 satır)
 
 bool waitingForPc = false;
 unsigned long wakeStart = 0;
@@ -206,21 +242,24 @@ String clockText(uint32_t epoch) {
   return String(buf);
 }
 
-// Son 10 olayı saatiyle birlikte kalıcı olarak tutar
-void logEvent(const String& msg) {
+// Son 10 satırı saatiyle birlikte kalıcı olarak tutar
+void addLogLine(String& log, const char* key, const String& msg) {
   String stamp = timeValid() ? clockText((uint32_t)time(nullptr))
                              : ("açılıştan " + String(millis() / 60000) + " dk");
-  eventLog = stamp + "  " + msg + "\n" + eventLog;
+  log = stamp + "  " + msg + "\n" + log;
 
   int count = 0;
-  for (unsigned int i = 0; i < eventLog.length(); i++) {
-    if (eventLog[i] == '\n' && ++count == 10) {
-      eventLog = eventLog.substring(0, i + 1);
+  for (unsigned int i = 0; i < log.length(); i++) {
+    if (log[i] == '\n' && ++count == 10) {
+      log = log.substring(0, i + 1);
       break;
     }
   }
-  prefs.putString("log", eventLog);
+  prefs.putString(key, log);
 }
+
+void logEvent(const String& msg) { addLogLine(eventLog, "log", msg); }
+void logWifi(const String& msg) { addLogLine(wifiLog, "wlog", msg); }
 
 String durationText(long secs) {
   if (secs < 0) secs = 0;
@@ -242,17 +281,98 @@ String resetReasonText() {
   }
 }
 
+// ---------- WIFI ----------
+String wifiReasonText(uint8_t reason) {
+  String t;
+  switch (reason) {
+    case 0:   return "sebep bilinmiyor";
+    case 2:   t = "oturum düştü"; break;
+    case 4:   t = "modem hareketsiz saydı"; break;
+    case 8:   t = "bağlantı bırakıldı"; break;
+    case 15:
+    case 204: t = "şifre el sıkışması zaman aşımı"; break;
+    case 200: t = "modem sinyali kayboldu"; break;
+    case 201: t = "ağ bulunamadı"; break;
+    case 202: t = "kimlik doğrulama hatası"; break;
+    case 203: t = "modem kabul etmedi"; break;
+    case 205: t = "bağlantı kurulamadı"; break;
+    default:  t = "diğer"; break;
+  }
+  return t + ", kod " + String(reason);
+}
+
+void onWifiDisconnected(WiFiEvent_t event, WiFiEventInfo_t info) {
+  uint8_t reason = info.wifi_sta_disconnected.reason;
+  unsigned long now = millis();
+  portENTER_CRITICAL(&wifiMux);
+  wifiFailReason = reason;
+  if (wifiEverUp && !wifiDropOpen) {   // kopmanın ilk sebebi önemli, sonraki denemeler değil
+    if (!wifiDropReady) {              // önceki kopma daha yazılmadıysa tek kopma sayılır
+      wifiDropReason = reason;
+      wifiDropAt = now;
+    }
+    wifiDropReady = false;
+    wifiDropOpen = true;
+  }
+  portEXIT_CRITICAL(&wifiMux);
+}
+
+void onWifiGotIp(WiFiEvent_t event, WiFiEventInfo_t info) {
+  unsigned long now = millis();
+  portENTER_CRITICAL(&wifiMux);
+  wifiEverUp = true;
+  if (wifiDropOpen) {
+    wifiUpAt = now;
+    wifiDropOpen = false;
+    wifiDropReady = true;
+  }
+  portEXIT_CRITICAL(&wifiMux);
+}
+
+// Biten kopmayı günlüğe yazar, sinyal gücünü izler
+void trackWifi() {
+  portENTER_CRITICAL(&wifiMux);
+  bool ready = wifiDropReady;
+  unsigned long secs = (wifiUpAt - wifiDropAt) / 1000;
+  uint8_t reason = wifiDropReason;
+  wifiDropReady = false;
+  portEXIT_CRITICAL(&wifiMux);
+  if (ready) {
+    wifiDropCount++;
+    logWifi(String(secs) + " sn koptu (" + wifiReasonText(reason) + "), sinyal " +
+            String(lastRssi) + " > " + String(WiFi.RSSI()) + " dBm");
+  }
+  int rssi = WiFi.RSSI();
+  if (rssi != 0) lastRssi = rssi;
+}
+
+// Nedenini kaydedip yeniden başlar (açılış mesajında gösterilir)
+void restartWithNote(const String& note) {
+  if (prefs.getString("rstnote", "") != note) prefs.putString("rstnote", note);
+  ESP.restart();
+}
+
 void connectWiFi() {
+  WiFi.onEvent(onWifiDisconnected, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+  WiFi.onEvent(onWifiGotIp, ARDUINO_EVENT_WIFI_STA_GOT_IP);
   WiFi.persistent(false);   // her bağlanışta ayarları flash'a yazma
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);     // WiFi uyku modu kapalı: daha düşük gecikme
   WiFi.config(localIP, gateway, subnet, dns1, dns2);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   unsigned long start = millis();
+  unsigned long lastTry = start;
   while (WiFi.status() != WL_CONNECTED) {
-    if (millis() - start > 30000) ESP.restart();
+    if (millis() - start > WIFI_BOOT_WAIT) {
+      restartWithNote("Açılışta WiFi'ye bağlanılamadı (" + wifiReasonText(wifiFailReason) + ").");
+    }
+    if (millis() - lastTry > WIFI_BOOT_RETRY) {
+      lastTry = millis();
+      WiFi.reconnect();
+    }
     delay(500);
   }
+  bootWifiMs = millis() - start;
 }
 
 // ESP yeniden başladığında Telegram'da bekleyen eski komutları çalıştırma
@@ -385,7 +505,7 @@ void checkWakeTimer() {
   if (clockOk) {
     due = (uint32_t)time(nullptr) >= wakeAtEpoch;   // kesintiden sonra geç kalsa da hemen tetiklenir
   } else {
-    due = millis() > 180000;   // saat hiç alınamadıysa: hiç açmamaktansa erken aç
+    due = millis() - ntpStart > 180000;   // saat hiç alınamadıysa: hiç açmamaktansa erken aç
   }
   if (!due) return;
 
@@ -513,7 +633,7 @@ void sendHelp(const String& chatId) {
     "Zamanlayıcıyı İptal Et\n"
     "Bilgi - ESP bilgisi\n"
     "Geçmiş - son olaylar\n"
-    "Güç Menüsü - kilitle, uyku, yeniden başlat, kapat\n\n"
+    "Güç Menüsü - kilitle, uyku, yeniden başlat, kapat, RustDesk'i başlat\n\n"
     "Yazarak da kullanabilirsin: /ac, /durum, /zamanla 120, /zamanlayici, /iptal, /bilgi, /gecmis, "
     "/kilitle, /uyku, /yenidenbaslat, /kapat");
 }
@@ -613,6 +733,8 @@ void onCommandDelivered(const String& cmd) {
     msg = "Komut PC'ye ulaştı, PC uykuya geçiyor.";
   } else if (cmd == "kilit") {
     msg = "PC kilitlendi.";
+  } else if (cmd == "rustdesk") {
+    msg = "Komut PC'ye ulaştı, RustDesk servisi başlatılıyor. Birkaç saniye sonra bağlanmayı dene.";
   } else if (cmd == "iptal") {
     shutdownExpected = false;
     msg = "İptal komutu PC'ye ulaştı.";
@@ -648,6 +770,7 @@ String normalize(String t) {
   if (t == "Yeniden Başlat") return "/yenidenbaslat";
   if (t == "Bilgisayarı Kapat") return "/kapat";
   if (t == "Kapatmayı İptal Et") return "/kapatiptal";
+  if (t == "RustDesk'i Başlat") return "/rustdesk";
   if (t == "Geri") return "/geri";
   if (t == "Evet, onaylıyorum") return "/onay";
   if (t.startsWith("/")) {
@@ -785,6 +908,17 @@ void handleMessages(int count) {
         queueCommand("kilit");
         sendMain(chatId, "Kilitleme komutu sıraya alındı.");
       }
+    } else if (cmd == "/rustdesk") {
+      if (!agentAlive()) {
+        if (pcIsOnline()) {
+          sendMain(chatId, "PC açık ama PC ajanı yanıt vermiyor. Komut iletilemez.");
+        } else {
+          sendMain(chatId, "PC kapalı ya da uykuda görünüyor. Önce PC'yi aç.");
+        }
+      } else {
+        queueCommand("rustdesk");
+        sendMain(chatId, "RustDesk servisini başlatma komutu sıraya alındı.");
+      }
     } else if (cmd == "/kapatiptal") {
       if (!agentAlive()) {
         if (pcIsOnline()) {
@@ -798,9 +932,12 @@ void handleMessages(int count) {
       }
     } else if (cmd == "/gecmis") {
       bot.sendMessage(chatId, eventLog.length() == 0 ? "Kayıt yok." : "Son olaylar:\n" + eventLog, "");
+      // Ayrı mesaj: kütüphanenin tek mesaj sınırı 1500 bayt
+      if (wifiLog.length() > 0) bot.sendMessage(chatId, "Son WiFi kopmaları:\n" + wifiLog, "");
     } else if (cmd == "/bilgi") {
       String msg = "ESP IP: <tg-spoiler>" + WiFi.localIP().toString() + "</tg-spoiler>";
       msg += "\nSinyal: " + String(WiFi.RSSI()) + " dBm";
+      msg += "\nWiFi kopması (açılıştan beri): " + String(wifiDropCount);
       msg += "\nÇalışma süresi: " + uptimeText();
       msg += "\nBoş bellek (DRAM): " + String(heap_caps_get_free_size(MALLOC_CAP_8BIT) / 1024) + " KB";
       msg += "\nEn düşük boş bellek: " + String(heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT) / 1024) + " KB";
@@ -842,6 +979,7 @@ void telegramHealth() {
   if (tlsVerified && !certFallback && millis() - telegramFailSince > TELEGRAM_FAIL_FALLBACK) {
     // İnternet var mı? Sunucuya TCP bağlantısı kurulabiliyorsa sorun büyük ihtimalle sertifikadır
     WiFiClient probe;
+    esp_task_wdt_reset();
     if (probe.connect("api.telegram.org", 443, 3000)) {
       probe.stop();
       certFallback = true;
@@ -860,6 +998,7 @@ void heartbeat() {
   if (millis() - lastTelegramOk > 600000) return;
 
   WiFiClientSecure client;
+  client.setHandshakeTimeout(TLS_TIMEOUT_SEC);
   client.setInsecure();   // URL'de sadece "yaşıyorum" sinyali var, başka veri gitmez
   HTTPClient http;
   http.setTimeout(8000);
@@ -1014,11 +1153,16 @@ void setupServer() {
 void setup() {
   Serial.begin(115200);
 
+  prefs.begin("pc", false);   // WiFi'den önce: bağlanamazsa nedeni kaydedilir
+  securedClient.setTimeout(NET_TIMEOUT_SEC);
+  securedClient.setHandshakeTimeout(TLS_TIMEOUT_SEC);
+
   connectWiFi();
   pcWasOnline = pcIsOnline();   // açılışta PC durumunu bil, yanlış bildirim gelmesin
 
   // Sertifika doğrulaması için saat gerekir
   configTime(TIME_ZONE_SEC, 0, "pool.ntp.org");
+  ntpStart = millis();
   time_t now = time(nullptr);
   unsigned long start = millis();
   while (now < 24 * 3600 && millis() - start < 20000) {
@@ -1031,11 +1175,13 @@ void setup() {
     applyStrictTls();
   }
 
-  prefs.begin("pc", false);
   wakeAtEpoch = prefs.getUInt("wakeAt", 0);
   stopAtEpoch = prefs.getUInt("stopAt", 0);
   stopKind = prefs.getString("stopKind", "");
   eventLog = prefs.getString("log", "");
+  wifiLog = prefs.getString("wlog", "");
+  String restartNote = prefs.getString("rstnote", "");
+  if (restartNote.length() > 0) prefs.remove("rstnote");
   // Bellek azaldığı için mi yeniden başladık?
   String lowMemNote = "";
   uint32_t lowMem = prefs.getUInt("lowmem", 0);
@@ -1065,6 +1211,10 @@ void setup() {
   logEvent("ESP başladı (" + resetReasonText() + ")");
   if (outageText.length() > 0) logEvent(outageText);
   if (lowMemNote.length() > 0) logEvent(lowMemNote);
+  if (restartNote.length() > 0) logEvent(restartNote);
+  if (bootWifiMs > WIFI_BOOT_RETRY) {
+    logWifi("Açılışta " + String(bootWifiMs / 1000) + " sn'de bağlandı (" + wifiReasonText(wifiFailReason) + ")");
+  }
 
   ArduinoOTA.setHostname("pc-uyandirici");
   ArduinoOTA.setPassword(OTA_PASS);
@@ -1076,11 +1226,12 @@ void setup() {
   lastTelegramOk = millis();
   lastHeartbeat = millis() - HEARTBEAT_INTERVAL + 30000;   // ilk sinyal ~30 sn sonra
 
-  esp_task_wdt_init(60, true);
+  esp_task_wdt_init(WATCHDOG_SEC, true);
   esp_task_wdt_add(NULL);
 
   String bootMsg = "ESP yeniden başladı (" + resetReasonText() + ").";
   if (lowMemNote.length() > 0) bootMsg += "\n" + lowMemNote;
+  if (restartNote.length() > 0) bootMsg += "\n" + restartNote;
   if (outageText.length() > 0) bootMsg += "\n" + outageText;
   bootMsg += "\n" + timerText();
   sendMain(ALLOWED_CHAT_ID, bootMsg);
@@ -1111,22 +1262,32 @@ void loop() {
   }
 
   if (WiFi.status() != WL_CONNECTED) {
-    if (wifiLostSince == 0) wifiLostSince = millis();
-    if (millis() - wifiLostSince > WIFI_LOST_RESTART) ESP.restart();
-    WiFi.reconnect();
+    if (wifiLostSince == 0) {
+      wifiLostSince = millis();
+      lastWifiRetry = millis();   // önce çekirdeğin kendi yeniden bağlanmasına fırsat ver
+    }
+    if (millis() - wifiLostSince > WIFI_LOST_RESTART) {
+      restartWithNote("WiFi 5 dk geri gelmedi (" + wifiReasonText(wifiDropReason) + ").");
+    }
+    if (millis() - lastWifiRetry > WIFI_RETRY_INTERVAL) {
+      lastWifiRetry = millis();
+      WiFi.reconnect();
+    }
     delay(1000);
     return;
   }
   wifiLostSince = 0;
+  trackWifi();
 
   // Saat sonradan geldiyse sertifika doğrulamasını aç
   if (!tlsVerified && !certFallback && timeValid()) applyStrictTls();
 
   if (millis() - lastCheck > CHECK_INTERVAL) {
     int count = bot.getUpdates(bot.last_message_received + 1);
-    while (count) {
+    // Tur başına en fazla 5 paket: mesaj yağmurunda diğer işler (API, zamanlayıcı) aç kalmasın
+    for (int i = 0; count && i < 5; i++) {
       handleMessages(count);
-      count = bot.getUpdates(bot.last_message_received + 1);
+      count = i == 4 ? 0 : bot.getUpdates(bot.last_message_received + 1);
     }
     lastCheck = millis();
   }
@@ -1143,5 +1304,6 @@ void loop() {
   }
   monitorPc();
   telegramHealth();
+  esp_task_wdt_reset();   // heartbeat kendi bağlantısını kullanır, süresi ayrı sayılsın
   heartbeat();
 }

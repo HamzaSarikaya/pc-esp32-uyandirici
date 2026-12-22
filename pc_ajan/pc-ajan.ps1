@@ -1,5 +1,5 @@
 # PC ajani: ESP32'ye her 5 saniyede bir "bekleyen komut var mi" diye sorar ve uygular.
-# Komutlar: kapat, yeniden, uyku, kilit, iptal.
+# Komutlar: kapat, yeniden, uyku, kilit, iptal, rustdesk.
 # Kapatma ve yeniden baslatma ZORLA YAPILMAZ (/f yok): Baslat menusundeki "Bilgisayari kapat"
 # ile ayni sekilde acik uygulamalara kapanma istegi gider, kaydedilmemis is varsa kapanmayabilir.
 # Kurulum: pc-ajan-kur.ps1 (Gorev Zamanlayici ile oturum acilinca baslar, 5 dk'da bir da kontrol eder).
@@ -33,6 +33,19 @@ function Imzali-Istek([string]$yol, [string]$dk = "") {
   Invoke-RestMethod -Uri $uri -Headers @{ "X-Zaman" = "$zaman"; "X-Imza" = $imza } -TimeoutSec 8
 }
 
+# RustDesk servisini baslatir. Normalde yonetici izni (UAC) ister; rustdesk-izin.ps1 bir kez calistirilinca
+# bu kullanici servisi izinsiz baslatabilir.
+function RustDesk-Baslat {
+  try {
+    $s = Get-Service -Name "RustDesk" -ErrorAction Stop
+    if ($s.Status -eq "Running") { Yaz "RustDesk servisi zaten calisiyor"; return }
+    Start-Service -Name "RustDesk" -ErrorAction Stop
+    Yaz "RustDesk servisi baslatildi"
+  } catch {
+    Yaz "RustDesk servisi baslatilamadi: $($_.Exception.Message)"
+  }
+}
+
 Yaz "Ajan basladi (PID $PID)"
 $hataSayisi = 0
 
@@ -47,6 +60,7 @@ while ($true) {
       "uyku"    { rundll32.exe powrprof.dll,SetSuspendState 0,1,0 }
       "kilit"   { rundll32.exe user32.dll,LockWorkStation }
       "iptal"   { shutdown.exe /a }
+      "rustdesk" { RustDesk-Baslat }
     }
   } catch {
     $hataSayisi++
